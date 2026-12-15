@@ -1,0 +1,7 @@
+cd ~/dev/ps2emu
+cat > .gitignore << 'EOF'
+/target
+Cargo.lock
+*.bin
+*.iso
+EOF/target
