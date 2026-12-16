@@ -5,3 +5,4 @@ Cargo.lock
 *.bin
 *.iso
 EOF/target
+echo "run*.log" >> .gitignore
