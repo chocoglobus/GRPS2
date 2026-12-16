@@ -1,17 +1,20 @@
-//! Карта памяти PS2 + INTC + DMAC + DMACext + SIF + IOP RAM + Timer0..3 + SIO + SBUS/VU-заглушки.
-
-use log::{debug, warn};
+use log::debug;
 use std::collections::HashMap;
 
 pub const RDRAM_SIZE: usize = 32 * 1024 * 1024;
 pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
 pub const BIOS_SIZE: usize = 4 * 1024 * 1024;
 pub const IOP_RAM_SIZE: usize = 2 * 1024 * 1024;
+pub const VU1_CODE_SIZE: usize = 16 * 1024;
+pub const VU1_DATA_SIZE: usize = 16 * 1024;
 
 pub const RDRAM_BASE: u32 = 0x0000_0000;
 pub const SCRATCHPAD_BASE: u32 = 0x7000_0000;
 pub const BIOS_BASE: u32 = 0x1FC0_0000;
 pub const IO_BASE: u32 = 0x1000_0000;
+pub const VU1_CODE_BASE: u32 = 0x1100_0000;
+pub const VU1_DATA_BASE: u32 = 0x1100_4000;
+pub const VU1_VIA_VIF1_BASE: u32 = 0x1200_0000;
 
 pub const INTC_STAT_ADDR: u32 = 0x1000_F000;
 pub const INTC_MASK_ADDR: u32 = 0x1000_F010;
@@ -88,6 +91,8 @@ pub struct Memory {
     pub scratchpad: Vec<u8>,
     pub bios: Vec<u8>,
     pub iop_ram: Vec<u8>,
+    pub vu1_code: Vec<u8>,
+    pub vu1_data: Vec<u8>,
     pub io: HashMap<u32, u8>,
 
     pub intc_stat: u32,
@@ -123,11 +128,18 @@ pub struct Memory {
 
 impl Memory {
     pub fn new() -> Self {
+        let mut vu1_data = vec![0u8; VU1_DATA_SIZE];
+        if vu1_data.len() > 0x1000 {
+            vu1_data[0x1000] = 0x18;
+        }
+
         Self {
             rdram: vec![0u8; RDRAM_SIZE],
             scratchpad: vec![0u8; SCRATCHPAD_SIZE],
             bios: vec![0u8; BIOS_SIZE],
             iop_ram: vec![0u8; IOP_RAM_SIZE],
+            vu1_code: vec![0u8; VU1_CODE_SIZE],
+            vu1_data,
             io: HashMap::new(),
             intc_stat: 0,
             intc_mask: 0,
@@ -181,252 +193,174 @@ impl Memory {
         let shift = (p - base) * 8;
         *reg = (*reg & !(0xFF << shift)) | ((val as u32) << shift);
     }
+pub fn read8(&self, addr: u32) -> u8 {
+    let p = Self::translate(addr);
 
-    fn log_io_read(p: u32, val: u8) {
-        if (0x1000_0000..0x1000_0100).contains(&p)
-            || (0x1000_E000..0x1000_F600).contains(&p)
-            || (UNK_IO_BASE..UNK_IO_END).contains(&p)
-            || (0x1F80_0000..0x1F80_2000).contains(&p)
-        {
-            debug!("IO read8  0x{:08X} -> 0x{:02X}", p, val);
+    if p < RDRAM_SIZE as u32 {
+        return self.rdram[p as usize];
+    }
+    if (SCRATCHPAD_BASE..SCRATCHPAD_BASE + SCRATCHPAD_SIZE as u32).contains(&p) {
+        return self.scratchpad[(p - SCRATCHPAD_BASE) as usize];
+    }
+    if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
+        return self.bios[(p - BIOS_BASE) as usize];
+    }
+    if (VU1_CODE_BASE..VU1_CODE_BASE + VU1_CODE_SIZE as u32).contains(&p) {
+        return self.vu1_code[(p - VU1_CODE_BASE) as usize];
+    }
+    if (VU1_DATA_BASE..VU1_DATA_BASE + VU1_DATA_SIZE as u32).contains(&p) {
+        return self.vu1_data[(p - VU1_DATA_BASE) as usize];
+    }
+    if (VU1_VIA_VIF1_BASE..VU1_VIA_VIF1_BASE + 0x2000).contains(&p) {
+        let off = (p - VU1_VIA_VIF1_BASE) as usize;
+        if off < VU1_CODE_SIZE {
+            return self.vu1_code[off];
+        } else if off - VU1_CODE_SIZE < VU1_DATA_SIZE {
+            return self.vu1_data[off - VU1_CODE_SIZE];
         }
+        return 0;
     }
 
-    fn log_io_write(p: u32, val: u8) {
-        if (0x1000_0000..0x1000_0100).contains(&p)
-            || (0x1000_E000..0x1000_F600).contains(&p)
-            || (UNK_IO_BASE..UNK_IO_END).contains(&p)
-            || (0x1F80_0000..0x1F80_2000).contains(&p)
-        {
-            debug!("IO write8 0x{:08X} <- 0x{:02X}", p, val);
-        }
+    if (TIMER0_COUNT..TIMER0_COUNT + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer0_count, TIMER0_COUNT, p);
+    }
+    if (TIMER0_MODE..TIMER0_MODE + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer0_mode, TIMER0_MODE, p);
+    }
+    if (TIMER0_COMP..TIMER0_COMP + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer0_comp, TIMER0_COMP, p);
+    }
+    if (TIMER0_HOLD..TIMER0_HOLD + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer0_hold, TIMER0_HOLD, p);
     }
 
-    pub fn read8(&self, addr: u32) -> u8 {
-        let p = Self::translate(addr);
-        if p < RDRAM_SIZE as u32 {
-            return self.rdram[p as usize];
-        }
-        if (SCRATCHPAD_BASE..SCRATCHPAD_BASE + SCRATCHPAD_SIZE as u32).contains(&p) {
-            return self.scratchpad[(p - SCRATCHPAD_BASE) as usize];
-        }
-        if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
-            return self.bios[(p - BIOS_BASE) as usize];
-        }
-
-        if (TIMER0_COUNT..TIMER0_COUNT + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer0_count, TIMER0_COUNT, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER0_MODE..TIMER0_MODE + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer0_mode, TIMER0_MODE, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER0_COMP..TIMER0_COMP + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer0_comp, TIMER0_COMP, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER0_HOLD..TIMER0_HOLD + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer0_hold, TIMER0_HOLD, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (TIMER1_COUNT..TIMER1_COUNT + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer1.count, TIMER1_COUNT, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER1_MODE..TIMER1_MODE + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer1.mode, TIMER1_MODE, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER1_COMP..TIMER1_COMP + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer1.comp, TIMER1_COMP, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER1_HOLD..TIMER1_HOLD + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer1.hold, TIMER1_HOLD, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (TIMER2_COUNT..TIMER2_COUNT + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer2.count, TIMER2_COUNT, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER2_MODE..TIMER2_MODE + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer2.mode, TIMER2_MODE, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER2_COMP..TIMER2_COMP + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer2.comp, TIMER2_COMP, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER2_HOLD..TIMER2_HOLD + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer2.hold, TIMER2_HOLD, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (TIMER3_COUNT..TIMER3_COUNT + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer3.count, TIMER3_COUNT, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER3_MODE..TIMER3_MODE + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer3.mode, TIMER3_MODE, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER3_COMP..TIMER3_COMP + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer3.comp, TIMER3_COMP, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (TIMER3_HOLD..TIMER3_HOLD + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.timer3.hold, TIMER3_HOLD, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (INTC_STAT_ADDR..INTC_STAT_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.intc_stat, INTC_STAT_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (INTC_MASK_ADDR..INTC_MASK_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.intc_mask, INTC_MASK_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (DMAC_CTRL_ADDR..DMAC_CTRL_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.dmac_ctrl, DMAC_CTRL_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (DMAC_STAT_ADDR..DMAC_STAT_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.dmac_stat, DMAC_STAT_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (DMAC_PCR_ADDR..DMAC_PCR_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.dmac_pcr, DMAC_PCR_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (DMAC_SQWC_ADDR..DMAC_SQWC_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.dmac_sqwc, DMAC_SQWC_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (DMAC_RBSR_ADDR..DMAC_RBSR_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.dmac_rbsr, DMAC_RBSR_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (DMAC_RBOR_ADDR..DMAC_RBOR_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.dmac_rbor, DMAC_RBOR_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (DMAC_BASE..DMAC_BASE + (DMAC_NUM_CHANNELS as u32) * DMAC_CHANNEL_STRIDE).contains(&p) {
-            let ch = ((p - DMAC_BASE) / DMAC_CHANNEL_STRIDE) as usize;
-            let reg_off = (p - DMAC_BASE) % DMAC_CHANNEL_STRIDE;
-            let reg_base = DMAC_BASE + (ch as u32) * DMAC_CHANNEL_STRIDE;
-            let ch_ref = &self.dma_channels[ch];
-            let v = match reg_off / 4 {
-                0 => Self::read_u32_bytes(ch_ref.chcr, reg_base, p),
-                1 => Self::read_u32_bytes(ch_ref.madr, reg_base + 4, p),
-                2 => Self::read_u32_bytes(ch_ref.qwc, reg_base + 8, p),
-                3 => Self::read_u32_bytes(ch_ref.tadr, reg_base + 12, p),
-                _ => 0,
-            };
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (DMACEXT_BASE..DMACEXT_BASE + DMACEXT_LEN as u32).contains(&p) {
-            let idx = ((p - DMACEXT_BASE) / 4) as usize;
-            let off = (p - DMACEXT_BASE) % 4;
-            let v = ((self.dmac_ext[idx] >> (off * 8)) & 0xFF) as u8;
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (SIO_LSR..SIO_LSR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(0x60, SIO_LSR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIO_LCR..SIO_LCR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sio_lcr, SIO_LCR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIO_IER..SIO_IER + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sio_ier, SIO_IER, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIO_ISR..SIO_ISR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(0x25, SIO_ISR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIO_ADDR..SIO_ADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sio, SIO_ADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (SIF_MAINADDR..SIF_MAINADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sif_mainaddr, SIF_MAINADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIF_SUBADDR..SIF_SUBADDR + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sif_subaddr, SIF_SUBADDR, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sif_msflag, SIF_MSFLAG, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-        if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
-            let v = Self::read_u32_bytes(self.sif_smflag, SIF_SMFLAG, p);
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        if (UNK_IO_BASE..UNK_IO_END).contains(&p) {
-            let v = if p == UNK_IO_1470 || p == UNK_IO_1472 {
-                1
-            } else {
-                *self.io.get(&p).unwrap_or(&0)
-            };
-            Self::log_io_read(p, v);
-            return v;
-        }
-
-        let v = *self.io.get(&p).unwrap_or(&0);
-        Self::log_io_read(p, v);
-        v
+    if (TIMER1_COUNT..TIMER1_COUNT + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer1.count, TIMER1_COUNT, p);
     }
+    if (TIMER1_MODE..TIMER1_MODE + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer1.mode, TIMER1_MODE, p);
+    }
+    if (TIMER1_COMP..TIMER1_COMP + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer1.comp, TIMER1_COMP, p);
+    }
+    if (TIMER1_HOLD..TIMER1_HOLD + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer1.hold, TIMER1_HOLD, p);
+    }
+
+    if (TIMER2_COUNT..TIMER2_COUNT + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer2.count, TIMER2_COUNT, p);
+    }
+    if (TIMER2_MODE..TIMER2_MODE + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer2.mode, TIMER2_MODE, p);
+    }
+    if (TIMER2_COMP..TIMER2_COMP + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer2.comp, TIMER2_COMP, p);
+    }
+    if (TIMER2_HOLD..TIMER2_HOLD + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer2.hold, TIMER2_HOLD, p);
+    }
+
+    if (TIMER3_COUNT..TIMER3_COUNT + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer3.count, TIMER3_COUNT, p);
+    }
+    if (TIMER3_MODE..TIMER3_MODE + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer3.mode, TIMER3_MODE, p);
+    }
+    if (TIMER3_COMP..TIMER3_COMP + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer3.comp, TIMER3_COMP, p);
+    }
+    if (TIMER3_HOLD..TIMER3_HOLD + 4).contains(&p) {
+        return Self::read_u32_bytes(self.timer3.hold, TIMER3_HOLD, p);
+    }
+
+    if (INTC_STAT_ADDR..INTC_STAT_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.intc_stat, INTC_STAT_ADDR, p);
+    }
+    if (INTC_MASK_ADDR..INTC_MASK_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.intc_mask, INTC_MASK_ADDR, p);
+    }
+
+    if (DMAC_CTRL_ADDR..DMAC_CTRL_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.dmac_ctrl, DMAC_CTRL_ADDR, p);
+    }
+    if (DMAC_STAT_ADDR..DMAC_STAT_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.dmac_stat, DMAC_STAT_ADDR, p);
+    }
+    if (DMAC_PCR_ADDR..DMAC_PCR_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.dmac_pcr, DMAC_PCR_ADDR, p);
+    }
+    if (DMAC_SQWC_ADDR..DMAC_SQWC_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.dmac_sqwc, DMAC_SQWC_ADDR, p);
+    }
+    if (DMAC_RBSR_ADDR..DMAC_RBSR_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.dmac_rbsr, DMAC_RBSR_ADDR, p);
+    }
+    if (DMAC_RBOR_ADDR..DMAC_RBOR_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.dmac_rbor, DMAC_RBOR_ADDR, p);
+    }
+
+    if (DMAC_BASE..DMAC_BASE + (DMAC_NUM_CHANNELS as u32) * DMAC_CHANNEL_STRIDE).contains(&p) {
+        let ch = ((p - DMAC_BASE) / DMAC_CHANNEL_STRIDE) as usize;
+        let reg_off = (p - DMAC_BASE) % DMAC_CHANNEL_STRIDE;
+        let reg_base = DMAC_BASE + (ch as u32) * DMAC_CHANNEL_STRIDE;
+        let ch_ref = &self.dma_channels[ch];
+        return match reg_off / 4 {
+            0 => Self::read_u32_bytes(ch_ref.chcr, reg_base, p),
+            1 => Self::read_u32_bytes(ch_ref.madr, reg_base + 4, p),
+            2 => Self::read_u32_bytes(ch_ref.qwc, reg_base + 8, p),
+            3 => Self::read_u32_bytes(ch_ref.tadr, reg_base + 12, p),
+            _ => 0,
+        };
+    }
+
+    if (DMACEXT_BASE..DMACEXT_BASE + DMACEXT_LEN as u32).contains(&p) {
+        let idx = ((p - DMACEXT_BASE) / 4) as usize;
+        let off = (p - DMACEXT_BASE) % 4;
+        return ((self.dmac_ext[idx] >> (off * 8)) & 0xFF) as u8;
+    }
+
+    if (SIO_LSR..SIO_LSR + 4).contains(&p) {
+        return Self::read_u32_bytes(0x60, SIO_LSR, p);
+    }
+    if (SIO_LCR..SIO_LCR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sio_lcr, SIO_LCR, p);
+    }
+    if (SIO_IER..SIO_IER + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sio_ier, SIO_IER, p);
+    }
+    if (SIO_ISR..SIO_ISR + 4).contains(&p) {
+        return Self::read_u32_bytes(0x25, SIO_ISR, p);
+    }
+    if (SIO_ADDR..SIO_ADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sio, SIO_ADDR, p);
+    }
+
+    if (SIF_MAINADDR..SIF_MAINADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sif_mainaddr, SIF_MAINADDR, p);
+    }
+    if (SIF_SUBADDR..SIF_SUBADDR + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sif_subaddr, SIF_SUBADDR, p);
+    }
+    if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sif_msflag, SIF_MSFLAG, p);
+    }
+    if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
+        return Self::read_u32_bytes(self.sif_smflag, SIF_SMFLAG, p);
+    }
+
+    if (UNK_IO_BASE..UNK_IO_END).contains(&p) {
+        return if p == UNK_IO_1470 || p == UNK_IO_1472 {
+            1
+        } else {
+            *self.io.get(&p).unwrap_or(&0)
+        };
+    }
+
+    *self.io.get(&p).unwrap_or(&0)
+}
 pub fn write8(&mut self, addr: u32, val: u8) {
     let p = Self::translate(addr);
+
     if p < RDRAM_SIZE as u32 {
         self.rdram[p as usize] = val;
         return;
@@ -435,8 +369,23 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         self.scratchpad[(p - SCRATCHPAD_BASE) as usize] = val;
         return;
     }
-
-    Self::log_io_write(p, val);
+    if (VU1_CODE_BASE..VU1_CODE_BASE + VU1_CODE_SIZE as u32).contains(&p) {
+        self.vu1_code[(p - VU1_CODE_BASE) as usize] = val;
+        return;
+    }
+    if (VU1_DATA_BASE..VU1_DATA_BASE + VU1_DATA_SIZE as u32).contains(&p) {
+        self.vu1_data[(p - VU1_DATA_BASE) as usize] = val;
+        return;
+    }
+    if (VU1_VIA_VIF1_BASE..VU1_VIA_VIF1_BASE + 0x2000).contains(&p) {
+        let off = (p - VU1_VIA_VIF1_BASE) as usize;
+        if off < VU1_CODE_SIZE {
+            self.vu1_code[off] = val;
+        } else if off - VU1_CODE_SIZE < VU1_DATA_SIZE {
+            self.vu1_data[off - VU1_CODE_SIZE] = val;
+        }
+        return;
+    }
 
     if (TIMER0_COUNT..TIMER0_COUNT + 4).contains(&p) {
         Self::write_u32_bytes(&mut self.timer0_count, TIMER0_COUNT, p, val);
@@ -595,7 +544,6 @@ pub fn write8(&mut self, addr: u32, val: u8) {
     if (SIO_ISR..SIO_ISR + 4).contains(&p) {
         return;
     }
-
     if (SIO_ADDR..SIO_ADDR + 4).contains(&p) {
         let shift = (p - SIO_ADDR) * 8;
         self.sio &= !(0xFF << shift);
@@ -652,22 +600,12 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         let bytes = (qwc as usize) * 16;
 
         let dmae = (self.dmac_ctrl & 1) != 0;
-        let dir = (chcr & 0x01) != 0;
-        let tie = (chcr & 0x40) != 0;
-
         if !dmae {
-            warn!("DMA ch{}: DMAE=0, запуск проигнорирован (chcr=0x{:08X})", ch, chcr);
+            debug!("DMA ch{}: DMAE=0", ch);
             return;
         }
 
-        debug!("DMA ch{}: madr=0x{:08X} tadr=0x{:08X} qwc={} bytes={} chcr=0x{:08X} dir={} tie={}",
-               ch, madr, tadr, qwc, bytes, chcr, dir, tie);
-
         match ch {
-            0 | 1 | 2 | 3 | 4 => {
-                debug!("DMA ch{}: VIF/GIF/IPU stub (madr=0x{:08X}, qwc={})", ch, madr, qwc);
-                // Завершаем DMA (ставим dmac_stat), чтобы BIOS не завис в ожидании
-            }
             5 => {
                 let src = (tadr as usize) & (IOP_RAM_SIZE - 1);
                 let dst = (madr as usize) & 0x01FF_FFFF;
@@ -677,7 +615,6 @@ pub fn write8(&mut self, addr: u32, val: u8) {
                 if len > 0 {
                     self.rdram[dst..dst + len].copy_from_slice(&self.iop_ram[src..src + len]);
                 }
-                debug!("DMA SIF0 ch5: {} bytes IOP_RAM[0x{:08X}] -> RDRAM[0x{:08X}]", len, src, dst);
             }
             6 | 7 => {
                 let src = (madr as usize) & 0x01FF_FFFF;
@@ -688,8 +625,6 @@ pub fn write8(&mut self, addr: u32, val: u8) {
                 if len > 0 {
                     self.iop_ram[dst..dst + len].copy_from_slice(&self.rdram[src..src + len]);
                 }
-                debug!("DMA SIF{} ch{}: {} bytes RDRAM[0x{:08X}] -> IOP_RAM[0x{:08X}]",
-                       ch - 5, ch, len, src, dst);
             }
             8 => {
                 let src = (madr as usize) & (SCRATCHPAD_SIZE - 1);
@@ -700,7 +635,6 @@ pub fn write8(&mut self, addr: u32, val: u8) {
                 if len > 0 {
                     self.rdram[dst..dst + len].copy_from_slice(&self.scratchpad[src..src + len]);
                 }
-                debug!("DMA SPR ch8: {} bytes SCRATCHPAD[0x{:08X}] -> RDRAM[0x{:08X}]", len, src, dst);
             }
             9 => {
                 let src = (madr as usize) & 0x01FF_FFFF;
@@ -711,11 +645,8 @@ pub fn write8(&mut self, addr: u32, val: u8) {
                 if len > 0 {
                     self.scratchpad[dst..dst + len].copy_from_slice(&self.rdram[src..src + len]);
                 }
-                debug!("DMA SPR ch9: {} bytes RDRAM[0x{:08X}] -> SCRATCHPAD[0x{:08X}]", len, src, dst);
             }
-            _ => {
-                warn!("DMA ch{}: неизвестный канал", ch);
-            }
+            _ => {}
         }
 
         self.dma_channels[ch].chcr &= !0x100;
@@ -847,6 +778,18 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
             return self.bios[(p - BIOS_BASE) as usize];
         }
+        if (SIF_MAINADDR..SIF_MAINADDR + 4).contains(&p) {
+            return Self::read_u32_bytes(self.sif_mainaddr, SIF_MAINADDR, p);
+        }
+        if (SIF_SUBADDR..SIF_SUBADDR + 4).contains(&p) {
+            return Self::read_u32_bytes(self.sif_subaddr, SIF_SUBADDR, p);
+        }
+        if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
+            return Self::read_u32_bytes(self.sif_msflag, SIF_MSFLAG, p);
+        }
+        if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
+            return Self::read_u32_bytes(self.sif_smflag, SIF_SMFLAG, p);
+        }
         *self.io.get(&p).unwrap_or(&0)
     }
 
@@ -857,6 +800,30 @@ pub fn write8(&mut self, addr: u32, val: u8) {
             return;
         }
         if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
+            return;
+        }
+        if (SIF_MAINADDR..SIF_MAINADDR + 4).contains(&p) {
+            let shift = (p - SIF_MAINADDR) * 8;
+            self.sif_mainaddr &= !(0xFF << shift);
+            self.sif_mainaddr |= (val as u32) << shift;
+            return;
+        }
+        if (SIF_SUBADDR..SIF_SUBADDR + 4).contains(&p) {
+            let shift = (p - SIF_SUBADDR) * 8;
+            self.sif_subaddr &= !(0xFF << shift);
+            self.sif_subaddr |= (val as u32) << shift;
+            return;
+        }
+        if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
+            let shift = (p - SIF_MSFLAG) * 8;
+            self.sif_msflag &= !(0xFF << shift);
+            self.sif_msflag |= (val as u32) << shift;
+            return;
+        }
+        if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
+            let shift = (p - SIF_SMFLAG) * 8;
+            self.sif_smflag &= !(0xFF << shift);
+            self.sif_smflag |= (val as u32) << shift;
             return;
         }
         self.io.insert(p, val);
