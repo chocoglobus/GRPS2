@@ -1,4 +1,4 @@
-use log::debug;
+use log::{debug, info, warn};
 use std::collections::HashMap;
 
 pub const RDRAM_SIZE: usize = 32 * 1024 * 1024;
@@ -44,6 +44,10 @@ pub const SIF_MAINADDR: u32 = 0x1000_F200;
 pub const SIF_SUBADDR: u32 = 0x1000_F210;
 pub const SIF_MSFLAG: u32 = 0x1000_F220;
 pub const SIF_SMFLAG: u32 = 0x1000_F230;
+
+pub const SIF_STATUS_SIFINIT: u32 = 0x0001_0000;
+pub const SIF_STATUS_CMDINIT: u32 = 0x0002_0000;
+pub const SIF_STATUS_BOOTEND: u32 = 0x0004_0000;
 
 pub const TIMER0_COUNT: u32 = 0x1000_0000;
 pub const TIMER0_MODE: u32 = 0x1000_0010;
@@ -116,6 +120,12 @@ pub struct Memory {
     pub sif_msflag: u32,
     pub sif_smflag: u32,
 
+    pub iop_intc_stat: u32,
+    pub iop_intc_mask: u32,
+    pub iop_timer: [Timer; 4],
+    pub iop_sio_lcr: u32,
+    pub iop_sio_ier: u32,
+
     pub timer0_count: u32,
     pub timer0_mode: u32,
     pub timer0_comp: u32,
@@ -158,6 +168,11 @@ impl Memory {
             sif_subaddr: 0,
             sif_msflag: 0,
             sif_smflag: 0,
+            iop_intc_stat: 0,
+            iop_intc_mask: 0,
+            iop_timer: [Timer::default(); 4],
+            iop_sio_lcr: 0,
+            iop_sio_ier: 0,
             timer0_count: 0,
             timer0_mode: 0,
             timer0_comp: 0,
@@ -171,28 +186,39 @@ impl Memory {
     pub fn load_bios(&mut self, path: &str) -> std::io::Result<()> {
         let data = std::fs::read(path)?;
         let len = data.len().min(BIOS_SIZE);
+        info!(
+            "load_bios: file={} len={} data[0x2740]={:02X}{:02X}{:02X}{:02X} data[0x274C]={:02X}{:02X}{:02X}{:02X}",
+            path,
+            len,
+            data[0x2740], data[0x2741], data[0x2742], data[0x2743],
+            data[0x274C], data[0x274D], data[0x274E], data[0x274F]
+        );
         self.bios[..len].copy_from_slice(&data[..len]);
-        debug!("BIOS loaded: {} bytes from {}", len, path);
+        info!(
+            "load_bios AFTER copy: bios[0x2740]={:02X}{:02X}{:02X}{:02X} bios[0x274C]={:02X}{:02X}{:02X}{:02X}",
+            self.bios[0x2740], self.bios[0x2741], self.bios[0x2742], self.bios[0x2743],
+            self.bios[0x274C], self.bios[0x274D], self.bios[0x274E], self.bios[0x274F]
+        );
         Ok(())
     }
-
-    fn translate(addr: u32) -> u32 {
-        if addr >= 0x8000_0000 && addr < 0xC000_0000 {
-            addr & 0x1FFF_FFFF
-        } else {
-            addr
-        }
+fn translate(addr: u32) -> u32 {
+    if addr >= 0x8000_0000 && addr < 0xC000_0000 {
+        addr & 0x1FFF_FFFF
+    } else {
+        addr
     }
+}
 
-    fn read_u32_bytes(reg: u32, base: u32, p: u32) -> u8 {
-        let shift = (p - base) * 8;
-        ((reg >> shift) & 0xFF) as u8
-    }
+fn read_u32_bytes(reg: u32, base: u32, p: u32) -> u8 {
+    let shift = (p - base) * 8;
+    ((reg >> shift) & 0xFF) as u8
+}
 
-    fn write_u32_bytes(reg: &mut u32, base: u32, p: u32, val: u8) {
-        let shift = (p - base) * 8;
-        *reg = (*reg & !(0xFF << shift)) | ((val as u32) << shift);
-    }
+fn write_u32_bytes(reg: &mut u32, base: u32, p: u32, val: u8) {
+    let shift = (p - base) * 8;
+    *reg = (*reg & !(0xFF << shift)) | ((val as u32) << shift);
+}
+
 pub fn read8(&self, addr: u32) -> u8 {
     let p = Self::translate(addr);
 
@@ -212,12 +238,6 @@ pub fn read8(&self, addr: u32) -> u8 {
         return self.vu1_data[(p - VU1_DATA_BASE) as usize];
     }
     if (VU1_VIA_VIF1_BASE..VU1_VIA_VIF1_BASE + 0x2000).contains(&p) {
-        let off = (p - VU1_VIA_VIF1_BASE) as usize;
-        if off < VU1_CODE_SIZE {
-            return self.vu1_code[off];
-        } else if off - VU1_CODE_SIZE < VU1_DATA_SIZE {
-            return self.vu1_data[off - VU1_CODE_SIZE];
-        }
         return 0;
     }
 
@@ -369,6 +389,10 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         self.scratchpad[(p - SCRATCHPAD_BASE) as usize] = val;
         return;
     }
+    if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
+        warn!("EE write to BIOS at 0x{:08X} val=0x{:02X} — ignored", addr, val);
+        return;
+    }
     if (VU1_CODE_BASE..VU1_CODE_BASE + VU1_CODE_SIZE as u32).contains(&p) {
         self.vu1_code[(p - VU1_CODE_BASE) as usize] = val;
         return;
@@ -378,12 +402,6 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         return;
     }
     if (VU1_VIA_VIF1_BASE..VU1_VIA_VIF1_BASE + 0x2000).contains(&p) {
-        let off = (p - VU1_VIA_VIF1_BASE) as usize;
-        if off < VU1_CODE_SIZE {
-            self.vu1_code[off] = val;
-        } else if off - VU1_CODE_SIZE < VU1_DATA_SIZE {
-            self.vu1_data[off - VU1_CODE_SIZE] = val;
-        }
         return;
     }
 
@@ -512,7 +530,7 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         match reg_off / 4 {
             0 => {
                 Self::write_u32_bytes(&mut self.dma_channels[ch].chcr, reg_base, p, val);
-                if reg_off == 1 && (self.dma_channels[ch].chcr & 0x100) != 0 {
+                if reg_off == 3 && (self.dma_channels[ch].chcr & 0x0100_0000) != 0 {
                     self.run_dma_channel(ch);
                 }
             }
@@ -570,8 +588,8 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         let shift = (p - SIF_MSFLAG) * 8;
         self.sif_msflag &= !(0xFF << shift);
         self.sif_msflag |= (val as u32) << shift;
-        if (self.sif_msflag & 0x1) != 0 {
-            self.sif_smflag |= 0x2 | 0x4;
+        if (self.sif_msflag & SIF_STATUS_SIFINIT) != 0 {
+            self.sif_smflag |= SIF_STATUS_SIFINIT | SIF_STATUS_BOOTEND;
         }
         return;
     }
@@ -592,100 +610,136 @@ pub fn write8(&mut self, addr: u32, val: u8) {
 
     self.io.insert(p, val);
 }
-    fn run_dma_channel(&mut self, ch: usize) {
-        let chcr = self.dma_channels[ch].chcr;
-        let madr = self.dma_channels[ch].madr;
-        let qwc = self.dma_channels[ch].qwc & 0xFFFF;
-        let tadr = self.dma_channels[ch].tadr;
-        let bytes = (qwc as usize) * 16;
+fn run_dma_channel(&mut self, ch: usize) {
+    let chcr = self.dma_channels[ch].chcr;
+    let madr = self.dma_channels[ch].madr;
+    let qwc = self.dma_channels[ch].qwc & 0xFFFF;
+    let tadr = self.dma_channels[ch].tadr;
+    let bytes = (qwc as usize) * 16;
 
-        let dmae = (self.dmac_ctrl & 1) != 0;
-        if !dmae {
-            debug!("DMA ch{}: DMAE=0", ch);
+    let dmae = (self.dmac_ctrl & 1) != 0;
+    if !dmae {
+        debug!("DMA ch{}: DMAE=0", ch);
+        return;
+    }
+
+    match ch {
+        5 => {
+            let src = (tadr as usize) & (IOP_RAM_SIZE - 1);
+            let dst = (madr as usize) & (RDRAM_SIZE - 1);
+            let len = bytes
+                .min(IOP_RAM_SIZE.saturating_sub(src))
+                .min(RDRAM_SIZE.saturating_sub(dst));
+            if len > 0 {
+                self.rdram[dst..dst + len].copy_from_slice(&self.iop_ram[src..src + len]);
+            }
+        }
+        6 | 7 => {
+            let src = (madr as usize) & (RDRAM_SIZE - 1);
+            let dst = (tadr as usize) & (IOP_RAM_SIZE - 1);
+            let len = bytes
+                .min(RDRAM_SIZE.saturating_sub(src))
+                .min(IOP_RAM_SIZE.saturating_sub(dst));
+            if len > 0 {
+                self.iop_ram[dst..dst + len].copy_from_slice(&self.rdram[src..src + len]);
+            }
+        }
+        8 => {
+            let src = (madr as usize) & (SCRATCHPAD_SIZE - 1);
+            let dst = (tadr as usize) & (RDRAM_SIZE - 1);
+            let len = bytes
+                .min(SCRATCHPAD_SIZE.saturating_sub(src))
+                .min(RDRAM_SIZE.saturating_sub(dst));
+            if len > 0 {
+                self.rdram[dst..dst + len].copy_from_slice(&self.scratchpad[src..src + len]);
+            }
+        }
+        9 => {
+            let src = (madr as usize) & (RDRAM_SIZE - 1);
+            let dst = (tadr as usize) & (SCRATCHPAD_SIZE - 1);
+            let len = bytes
+                .min(RDRAM_SIZE.saturating_sub(src))
+                .min(SCRATCHPAD_SIZE.saturating_sub(dst));
+            if len > 0 {
+                self.scratchpad[dst..dst + len].copy_from_slice(&self.rdram[src..src + len]);
+            }
+        }
+        _ => {}
+    }
+
+    self.dma_channels[ch].chcr &= !0x0100_0000;
+    self.dmac_stat |= 1 << ch;
+}
+
+pub fn read16(&self, addr: u32) -> u16 {
+    (self.read8(addr) as u16) | ((self.read8(addr + 1) as u16) << 8)
+}
+
+pub fn read32(&self, addr: u32) -> u32 {
+    (self.read8(addr) as u32)
+        | ((self.read8(addr + 1) as u32) << 8)
+        | ((self.read8(addr + 2) as u32) << 16)
+        | ((self.read8(addr + 3) as u32) << 24)
+}
+
+pub fn write16(&mut self, addr: u32, val: u16) {
+    self.write8(addr, val as u8);
+    self.write8(addr + 1, (val >> 8) as u8);
+}
+
+pub fn write32(&mut self, addr: u32, val: u32) {
+    let p = Self::translate(addr);
+
+    if (DMAC_BASE..DMAC_BASE + (DMAC_NUM_CHANNELS as u32) * DMAC_CHANNEL_STRIDE).contains(&p) {
+        let ch = ((p - DMAC_BASE) / DMAC_CHANNEL_STRIDE) as usize;
+        let reg_off = (p - DMAC_BASE) % DMAC_CHANNEL_STRIDE;
+        if reg_off == 0 {
+            self.dma_channels[ch].chcr = val;
+            if (val & 0x0100_0000) != 0 {
+                self.run_dma_channel(ch);
+            }
             return;
         }
+    }
 
-        match ch {
-            5 => {
-                let src = (tadr as usize) & (IOP_RAM_SIZE - 1);
-                let dst = (madr as usize) & 0x01FF_FFFF;
-                let len = bytes
-                    .min(IOP_RAM_SIZE.saturating_sub(src))
-                    .min(RDRAM_SIZE.saturating_sub(dst));
-                if len > 0 {
-                    self.rdram[dst..dst + len].copy_from_slice(&self.iop_ram[src..src + len]);
-                }
-            }
-            6 | 7 => {
-                let src = (madr as usize) & 0x01FF_FFFF;
-                let dst = (tadr as usize) & (IOP_RAM_SIZE - 1);
-                let len = bytes
-                    .min(RDRAM_SIZE.saturating_sub(src))
-                    .min(IOP_RAM_SIZE.saturating_sub(dst));
-                if len > 0 {
-                    self.iop_ram[dst..dst + len].copy_from_slice(&self.rdram[src..src + len]);
-                }
-            }
-            8 => {
-                let src = (madr as usize) & (SCRATCHPAD_SIZE - 1);
-                let dst = (tadr as usize) & 0x01FF_FFFF;
-                let len = bytes
-                    .min(SCRATCHPAD_SIZE.saturating_sub(src))
-                    .min(RDRAM_SIZE.saturating_sub(dst));
-                if len > 0 {
-                    self.rdram[dst..dst + len].copy_from_slice(&self.scratchpad[src..src + len]);
-                }
-            }
-            9 => {
-                let src = (madr as usize) & 0x01FF_FFFF;
-                let dst = (tadr as usize) & (SCRATCHPAD_SIZE - 1);
-                let len = bytes
-                    .min(RDRAM_SIZE.saturating_sub(src))
-                    .min(SCRATCHPAD_SIZE.saturating_sub(dst));
-                if len > 0 {
-                    self.scratchpad[dst..dst + len].copy_from_slice(&self.rdram[src..src + len]);
-                }
-            }
-            _ => {}
+    if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
+        self.sif_msflag = val;
+        if (val & SIF_STATUS_SIFINIT) != 0 {
+            self.sif_smflag |= SIF_STATUS_SIFINIT | SIF_STATUS_BOOTEND;
         }
-
-        self.dma_channels[ch].chcr &= !0x100;
-        self.dmac_stat |= 1 << ch;
+        return;
     }
 
-    pub fn read16(&self, addr: u32) -> u16 {
-        (self.read8(addr) as u16) | ((self.read8(addr + 1) as u16) << 8)
+    if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
+        self.sif_smflag = val;
+        return;
     }
 
-    pub fn read32(&self, addr: u32) -> u32 {
-        (self.read8(addr) as u32)
-            | ((self.read8(addr + 1) as u32) << 8)
-            | ((self.read8(addr + 2) as u32) << 16)
-            | ((self.read8(addr + 3) as u32) << 24)
+    if (INTC_STAT_ADDR..INTC_STAT_ADDR + 4).contains(&p) {
+        self.intc_stat &= !val;
+        return;
     }
 
-    pub fn write16(&mut self, addr: u32, val: u16) {
-        self.write8(addr, val as u8);
-        self.write8(addr + 1, (val >> 8) as u8);
+    if (DMAC_STAT_ADDR..DMAC_STAT_ADDR + 4).contains(&p) {
+        self.dmac_stat &= !val;
+        return;
     }
 
-    pub fn write32(&mut self, addr: u32, val: u32) {
-        self.write8(addr, val as u8);
-        self.write8(addr + 1, (val >> 8) as u8);
-        self.write8(addr + 2, (val >> 16) as u8);
-        self.write8(addr + 3, (val >> 24) as u8);
-    }
+    self.write8(addr, val as u8);
+    self.write8(addr + 1, (val >> 8) as u8);
+    self.write8(addr + 2, (val >> 16) as u8);
+    self.write8(addr + 3, (val >> 24) as u8);
+}
 
-    pub fn intc_pending(&self) -> bool {
-        (self.intc_stat & self.intc_mask) != 0
-    }
+pub fn intc_pending(&self) -> bool {
+    (self.intc_stat & self.intc_mask) != 0
+}
 
-    pub fn dmac_pending(&self) -> bool {
-        let status = self.dmac_stat & 0xFFFF;
-        let mask = (self.dmac_ctrl >> 16) & 0xFFFF;
-        (status & mask) != 0 && (self.dmac_ctrl & 1) != 0
-    }
-
+pub fn dmac_pending(&self) -> bool {
+    let status = self.dmac_stat & 0xFFFF;
+    let mask = (self.dmac_ctrl >> 16) & 0xFFFF;
+    (status & mask) != 0 && (self.dmac_ctrl & 1) != 0
+}
     pub fn tick_timer0(&mut self) {
         if (self.timer0_mode & 0x80) == 0 {
             return;
@@ -762,6 +816,32 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         }
     }
 
+    pub fn tick_iop_timers(&mut self) {
+        for i in 0..4 {
+            let mode = self.iop_timer[i].mode;
+            if (mode & 0x80) == 0 {
+                continue;
+            }
+            let old = self.iop_timer[i].count;
+            self.iop_timer[i].count = old.wrapping_add(1);
+            if old == 0xFFFF_FFFF && self.iop_timer[i].count == 0 {
+                self.iop_timer[i].mode |= 0x1000;
+                self.iop_intc_stat |= 1 << (5 + i);
+            }
+            if (mode & 0x40) != 0 && self.iop_timer[i].count == self.iop_timer[i].comp {
+                self.iop_timer[i].mode |= 0x800;
+                self.iop_intc_stat |= 1 << (5 + i);
+                if (mode & 0x04) != 0 {
+                    self.iop_timer[i].count = 0;
+                }
+            }
+        }
+    }
+
+    pub fn iop_intc_pending(&self) -> bool {
+        (self.iop_intc_stat & self.iop_intc_mask) != 0
+    }
+
     fn iop_translate(addr: u32) -> u32 {
         if addr >= 0x8000_0000 && addr < 0xC000_0000 {
             addr & 0x1FFF_FFFF
@@ -772,29 +852,72 @@ pub fn write8(&mut self, addr: u32, val: u8) {
 
     pub fn iop_read8(&self, addr: u32) -> u8 {
         let p = Self::iop_translate(addr);
+
         if p < IOP_RAM_SIZE as u32 {
             return self.iop_ram[p as usize];
         }
         if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
             return self.bios[(p - BIOS_BASE) as usize];
         }
-        if (SIF_MAINADDR..SIF_MAINADDR + 4).contains(&p) {
-            return Self::read_u32_bytes(self.sif_mainaddr, SIF_MAINADDR, p);
+
+        if (0x1F80_0000..0x1F80_1000).contains(&p) {
+            for i in 0..4u32 {
+                let base = 0x1F80_0000 + i * 0x800;
+                if (base..base + 4).contains(&p) {
+                    return Self::read_u32_bytes(self.iop_timer[i as usize].count, base, p);
+                }
+                if (base + 0x10..base + 0x14).contains(&p) {
+                    return Self::read_u32_bytes(self.iop_timer[i as usize].mode, base + 0x10, p);
+                }
+                if (base + 0x20..base + 0x24).contains(&p) {
+                    return Self::read_u32_bytes(self.iop_timer[i as usize].comp, base + 0x20, p);
+                }
+                if (base + 0x30..base + 0x34).contains(&p) {
+                    return Self::read_u32_bytes(self.iop_timer[i as usize].hold, base + 0x30, p);
+                }
+            }
+            return 0;
         }
-        if (SIF_SUBADDR..SIF_SUBADDR + 4).contains(&p) {
-            return Self::read_u32_bytes(self.sif_subaddr, SIF_SUBADDR, p);
+
+        if (0x1F80_F000..0x1F80_F004).contains(&p) {
+            return Self::read_u32_bytes(self.iop_intc_stat, 0x1F80_F000, p);
         }
-        if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
-            return Self::read_u32_bytes(self.sif_msflag, SIF_MSFLAG, p);
+        if (0x1F80_F010..0x1F80_F014).contains(&p) {
+            return Self::read_u32_bytes(self.iop_intc_mask, 0x1F80_F010, p);
         }
-        if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
-            return Self::read_u32_bytes(self.sif_smflag, SIF_SMFLAG, p);
+
+        if (0x1F80_F200..0x1F80_F204).contains(&p) {
+            return Self::read_u32_bytes(self.sif_mainaddr, 0x1F80_F200, p);
         }
+        if (0x1F80_F210..0x1F80_F214).contains(&p) {
+            return Self::read_u32_bytes(self.sif_subaddr, 0x1F80_F210, p);
+        }
+        if (0x1F80_F220..0x1F80_F224).contains(&p) {
+            return Self::read_u32_bytes(self.sif_msflag, 0x1F80_F220, p);
+        }
+        if (0x1F80_F230..0x1F80_F234).contains(&p) {
+            return Self::read_u32_bytes(self.sif_smflag, 0x1F80_F230, p);
+        }
+
+        if (0x1F80_F100..0x1F80_F104).contains(&p) {
+            return Self::read_u32_bytes(self.iop_sio_lcr, 0x1F80_F100, p);
+        }
+        if (0x1F80_F110..0x1F80_F114).contains(&p) {
+            return Self::read_u32_bytes(0x60, 0x1F80_F110, p);
+        }
+        if (0x1F80_F120..0x1F80_F124).contains(&p) {
+            return Self::read_u32_bytes(self.iop_sio_ier, 0x1F80_F120, p);
+        }
+        if (0x1F80_F130..0x1F80_F134).contains(&p) {
+            return Self::read_u32_bytes(0x25, 0x1F80_F130, p);
+        }
+
         *self.io.get(&p).unwrap_or(&0)
     }
 
     pub fn iop_write8(&mut self, addr: u32, val: u8) {
         let p = Self::iop_translate(addr);
+
         if p < IOP_RAM_SIZE as u32 {
             self.iop_ram[p as usize] = val;
             return;
@@ -802,30 +925,80 @@ pub fn write8(&mut self, addr: u32, val: u8) {
         if (BIOS_BASE..BIOS_BASE + BIOS_SIZE as u32).contains(&p) {
             return;
         }
-        if (SIF_MAINADDR..SIF_MAINADDR + 4).contains(&p) {
-            let shift = (p - SIF_MAINADDR) * 8;
+
+        if (0x1F80_0000..0x1F80_1000).contains(&p) {
+            for i in 0..4u32 {
+                let base = 0x1F80_0000 + i * 0x800;
+                if (base..base + 4).contains(&p) {
+                    Self::write_u32_bytes(&mut self.iop_timer[i as usize].count, base, p, val);
+                    return;
+                }
+                if (base + 0x10..base + 0x14).contains(&p) {
+                    Self::write_u32_bytes(&mut self.iop_timer[i as usize].mode, base + 0x10, p, val);
+                    return;
+                }
+                if (base + 0x20..base + 0x24).contains(&p) {
+                    Self::write_u32_bytes(&mut self.iop_timer[i as usize].comp, base + 0x20, p, val);
+                    return;
+                }
+                if (base + 0x30..base + 0x34).contains(&p) {
+                    Self::write_u32_bytes(&mut self.iop_timer[i as usize].hold, base + 0x30, p, val);
+                    return;
+                }
+            }
+            return;
+        }
+
+        if (0x1F80_F000..0x1F80_F004).contains(&p) {
+            let shift = (p - 0x1F80_F000) * 8;
+            let mask = (val as u32) << shift;
+            self.iop_intc_stat &= !mask;
+            return;
+        }
+        if (0x1F80_F010..0x1F80_F014).contains(&p) {
+            let shift = (p - 0x1F80_F010) * 8;
+            self.iop_intc_mask &= !(0xFF << shift);
+            self.iop_intc_mask |= (val as u32) << shift;
+            return;
+        }
+
+        if (0x1F80_F200..0x1F80_F204).contains(&p) {
+            let shift = (p - 0x1F80_F200) * 8;
             self.sif_mainaddr &= !(0xFF << shift);
             self.sif_mainaddr |= (val as u32) << shift;
             return;
         }
-        if (SIF_SUBADDR..SIF_SUBADDR + 4).contains(&p) {
-            let shift = (p - SIF_SUBADDR) * 8;
+        if (0x1F80_F210..0x1F80_F214).contains(&p) {
+            let shift = (p - 0x1F80_F210) * 8;
             self.sif_subaddr &= !(0xFF << shift);
             self.sif_subaddr |= (val as u32) << shift;
             return;
         }
-        if (SIF_MSFLAG..SIF_MSFLAG + 4).contains(&p) {
-            let shift = (p - SIF_MSFLAG) * 8;
-            self.sif_msflag &= !(0xFF << shift);
-            self.sif_msflag |= (val as u32) << shift;
+        if (0x1F80_F220..0x1F80_F224).contains(&p) {
+            let shift = (p - 0x1F80_F220) * 8;
+            let mask = (val as u32) << shift;
+            self.sif_msflag &= !mask;
             return;
         }
-        if (SIF_SMFLAG..SIF_SMFLAG + 4).contains(&p) {
-            let shift = (p - SIF_SMFLAG) * 8;
+        if (0x1F80_F230..0x1F80_F234).contains(&p) {
+            let shift = (p - 0x1F80_F230) * 8;
             self.sif_smflag &= !(0xFF << shift);
             self.sif_smflag |= (val as u32) << shift;
             return;
         }
+
+        if (0x1F80_F100..0x1F80_F104).contains(&p) {
+            Self::write_u32_bytes(&mut self.iop_sio_lcr, 0x1F80_F100, p, val);
+            return;
+        }
+        if (0x1F80_F120..0x1F80_F124).contains(&p) {
+            Self::write_u32_bytes(&mut self.iop_sio_ier, 0x1F80_F120, p, val);
+            return;
+        }
+        if (0x1F80_F130..0x1F80_F134).contains(&p) {
+            return;
+        }
+
         self.io.insert(p, val);
     }
 
@@ -846,6 +1019,46 @@ pub fn write8(&mut self, addr: u32, val: u8) {
     }
 
     pub fn iop_write32(&mut self, addr: u32, val: u32) {
+        let p = Self::iop_translate(addr);
+
+        if (0x1F80_F000..0x1F80_F004).contains(&p) {
+            self.iop_intc_stat &= !val;
+            return;
+        }
+        if (0x1F80_F010..0x1F80_F014).contains(&p) {
+            self.iop_intc_mask = val;
+            return;
+        }
+        if (0x1F80_F220..0x1F80_F224).contains(&p) {
+            self.sif_msflag &= !val;
+            return;
+        }
+        if (0x1F80_F230..0x1F80_F234).contains(&p) {
+            self.sif_smflag = val;
+            return;
+        }
+        if (0x1F80_0000..0x1F80_1000).contains(&p) {
+            for i in 0..4u32 {
+                let base = 0x1F80_0000 + i * 0x800;
+                if p == base {
+                    self.iop_timer[i as usize].count = val;
+                    return;
+                }
+                if p == base + 0x10 {
+                    self.iop_timer[i as usize].mode = val;
+                    return;
+                }
+                if p == base + 0x20 {
+                    self.iop_timer[i as usize].comp = val;
+                    return;
+                }
+                if p == base + 0x30 {
+                    self.iop_timer[i as usize].hold = val;
+                    return;
+                }
+            }
+        }
+
         self.iop_write8(addr, val as u8);
         self.iop_write8(addr + 1, (val >> 8) as u8);
         self.iop_write8(addr + 2, (val >> 16) as u8);
